@@ -1,3 +1,5 @@
+![SpriteEngine Logo](image.jpg%20(1)%20(1).png)
+
 <div align="center">
 
   <h1>Sprite Engine</h1>
