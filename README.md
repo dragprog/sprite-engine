@@ -4,6 +4,8 @@
 
   <p><strong>A fault-tolerant actor runtime for Rust. Like React, but for concurrent systems.</strong></p>
 
+  [On Crates](https://crates.io/crates/sprite-core)
+
   <p>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-2021-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2021"/></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue?style=for-the-badge&logo=apache" alt="License Apache 2.0"/></a>
