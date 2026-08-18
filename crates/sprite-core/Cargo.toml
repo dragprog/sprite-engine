@@ -1,0 +1,29 @@
+[package]
+name = "sprite-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sprite Engine — a fault-tolerant actor runtime for Rust"
+keywords = ["actor", "runtime", "fault-tolerant", "concurrent"]
+categories = ["concurrency"]
+
+[dependencies]
+bumpalo = { workspace = true }
+crossbeam-channel = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "recovery_speed"
+harness = false
+
+[[bench]]
+name = "mailbox_throughput"
+harness = false

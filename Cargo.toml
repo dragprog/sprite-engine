@@ -1,0 +1,37 @@
+[workspace]
+members = ["crates/sprite-core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Stefan Dragan <stefan.dragan95@gmail.com>"]
+license = "Apache-2.0"
+repository = "https://github.com/dragprog/sprite-engine"
+rust-version = "1.75"
+
+[workspace.dependencies]
+bumpalo = { version = "3.16", features = ["collections"] }
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+thiserror = "1.0"
+tracing = "0.1"
+criterion = { version = "0.5", features = ["html_reports"] }
+tempfile = "3.10"
+
+[profile.dev]
+opt-level = 0
+debug = true
+panic = "unwind"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+panic = "unwind"
+codegen-units = 1
+strip = true
+
+[profile.bench]
+inherits = "release"
+debug = true
+lto = "thin"
