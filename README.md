@@ -1,5 +1,4 @@
 <div align="center">
-  <img src="https://raw.githubusercontent.com/dragprog/sprite-engine/main/assets/logo.png" alt="Sprite Logo" width="180"/>
 
   <h1>Sprite Engine</h1>
 
