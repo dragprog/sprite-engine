@@ -8,6 +8,11 @@
 
   [On Crates](https://crates.io/crates/sprite-core)
 
+[![Crates.io Version](https://img.shields.io/crates/v/sprite-engine)](https://crates.io/crates/sprite-engine)
+[![Crates.io Total Downloads](https://img.shields.io/crates/d/sprite-engine)](https://crates.io/crates/sprite-engine)
+[![Crates.io Recent Downloads](https://img.shields.io/crates/dr/sprite-engine)](https://crates.io/crates/sprite-engine)
+[![docs.rs](https://img.shields.io/docsrs/sprite-engine)](https://docs.rs/sprite-engine)
+
   <p>
     <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-2021-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2021"/></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue?style=for-the-badge&logo=apache" alt="License Apache 2.0"/></a>
