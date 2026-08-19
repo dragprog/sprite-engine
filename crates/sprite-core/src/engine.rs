@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use parking_lot::RwLock;
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{unbounded, Sender, Receiver, Select, TryRecvError};
 
 use crate::actor::{Context, StateStore};
 use crate::arena::Arena;
@@ -42,15 +42,93 @@ pub(crate) struct EngineInner {
     pub(crate) registry: Arc<Registry>,
     pub(crate) channels: RwLock<HashMap<u64, Sender<Message>>>,
     pub(crate) running: AtomicBool,
+    workers: Vec<Sender<WorkerMsg>>,
+    next_worker: AtomicU64,
+}
+
+enum WorkerMsg {
+    Spawn(SpawnParams),
+    Shutdown,
+}
+
+struct SpawnParams {
+    id: u64,
+    name: String,
+    rx: Receiver<Message>,
+    tx: Sender<Message>,
+    setup: Arc<dyn Fn(&mut Context) + Send + Sync>,
+    state_store: StateStore,
+    arena_size: usize,
+    max_recoveries: u32,
+    recovery_window: Duration,
+    engine: Weak<EngineInner>,
+    registry: Arc<Registry>,
+}
+
+struct LocalActor {
+    id: u64,
+    name: String,
+    rx: Receiver<Message>,
+    tx: Sender<Message>,
+    state_store: StateStore,
+    setup: Arc<dyn Fn(&mut Context) + Send + Sync>,
+    arena_size: usize,
+    max_recoveries: u32,
+    recovery_window: Duration,
+    engine: Weak<EngineInner>,
+    registry: Arc<Registry>,
+    arena: Arena,
+    ctx: Option<Context>,
+    is_first_mount: bool,
+    recovery_count: u32,
+    last_recovery: Instant,
+}
+
+impl LocalActor {
+    fn new(params: SpawnParams) -> Self {
+        Self {
+            id: params.id,
+            name: params.name,
+            rx: params.rx,
+            tx: params.tx,
+            state_store: params.state_store,
+            setup: params.setup,
+            arena_size: params.arena_size,
+            max_recoveries: params.max_recoveries,
+            recovery_window: params.recovery_window,
+            engine: params.engine,
+            registry: params.registry,
+            arena: Arena::with_capacity(params.arena_size),
+            ctx: None,
+            is_first_mount: true,
+            recovery_count: 0,
+            last_recovery: Instant::now(),
+        }
+    }
 }
 
 impl EngineInner {
     pub(crate) fn new() -> Self {
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+
+        let mut workers = Vec::with_capacity(num_workers);
+        for _ in 0..num_workers {
+            let (tx, rx) = unbounded::<WorkerMsg>();
+            std::thread::spawn(move || {
+                worker_loop(rx);
+            });
+            workers.push(tx);
+        }
+
         Self {
             next_id: AtomicU64::new(1),
             registry: Arc::new(Registry::new()),
             channels: RwLock::new(HashMap::new()),
             running: AtomicBool::new(true),
+            workers,
+            next_worker: AtomicU64::new(0),
         }
     }
 
@@ -72,7 +150,6 @@ impl EngineInner {
         }
     }
 
-    /// Spawn with defaults (used by Context::spawn)
     pub(crate) fn spawn_simple<F>(&self, name: &str, setup: F) -> Handle
     where F: Fn(&mut Context) + Send + Sync + 'static,
     {
@@ -107,79 +184,22 @@ impl EngineInner {
         let registry = self.registry.clone();
         let engine_weak = Arc::downgrade(&engine_arc);
 
-        std::thread::spawn(move || {
-            let mut arena = Arena::with_capacity(arena_size);
-            let mut recovery_count = 0u32;
-            let mut last_recovery = Instant::now();
-            let mut is_first_mount = true;
+        let params = SpawnParams {
+            id,
+            name: name_owned,
+            rx,
+            tx: tx.clone(),
+            setup,
+            state_store,
+            arena_size,
+            max_recoveries,
+            recovery_window,
+            engine: engine_weak,
+            registry,
+        };
 
-            loop {
-                let engine_ref = match engine_weak.upgrade() {
-                    Some(arc) => arc,
-                    None => break,
-                };
-
-                let mut ctx = Context::new(
-                    id, name_owned.clone(), state_store.clone(),
-                    rx.clone(), tx.clone(), engine_ref,
-                );
-                ctx.is_first_mount = is_first_mount;
-                let setup_clone = setup.clone();
-
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    setup_clone(&mut ctx);
-                    if is_first_mount {
-                        if let Some(ref h) = ctx.mount_handler {
-                            h();
-                        }
-                    }
-                    is_first_mount = false;
-
-                    loop {
-                        match ctx.rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(msg) => {
-                                ctx.metrics.inc_received();
-                                if let Some(ref handler) = ctx.message_handler {
-                                    handler(msg);
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                        if !ctx.engine.running.load(Ordering::SeqCst) {
-                            break;
-                        }
-                    }
-                    if let Some(ref h) = ctx.unmount_handler {
-                        h();
-                    }
-                }));
-
-                match result {
-                    Ok(()) => break,
-                    Err(_) => {
-                        ctx.metrics.inc_panic();
-                        recovery_count += 1;
-                        if recovery_count > max_recoveries && last_recovery.elapsed() < recovery_window {
-                            tracing::error!(
-                                "[Actor {}] CIRCUIT BREAKER TRIPPED after {} recoveries — halting.",
-                                id, recovery_count
-                            );
-                            break;
-                        }
-                        last_recovery = Instant::now();
-                        let start = Instant::now();
-                        arena.reset();
-                        let elapsed = start.elapsed();
-                        ctx.metrics.inc_recovery();
-                        tracing::debug!("[Actor {}] recovered in {:?}", id, elapsed);
-                        if let Some(ref h) = ctx.panic_handler {
-                            h();
-                        }
-                    }
-                }
-            }
-            registry.unregister(&name_owned);
-        });
+        let worker_idx = (self.next_worker.fetch_add(1, Ordering::Relaxed) as usize) % self.workers.len();
+        let _ = self.workers[worker_idx].send(WorkerMsg::Spawn(params));
 
         Handle { id, name: name.to_string(), tx: tx_for_handle }
     }
@@ -190,8 +210,203 @@ impl EngineInner {
             registry: self.registry.clone(),
             channels: RwLock::new(self.channels.read().clone()),
             running: AtomicBool::new(self.running.load(Ordering::SeqCst)),
+            workers: self.workers.clone(),
+            next_worker: AtomicU64::new(self.next_worker.load(Ordering::SeqCst)),
         }
     }
+}
+
+fn worker_loop(ctrl_rx: Receiver<WorkerMsg>) {
+    let mut actors: HashMap<u64, LocalActor> = HashMap::new();
+
+    'outer: loop {
+        let selected = {
+            let mut sel = Select::new();
+            let _ctrl_idx = sel.recv(&ctrl_rx);
+
+            let ids: Vec<u64> = actors.keys().cloned().collect();
+            for id in &ids {
+                let actor = actors.get(id).unwrap();
+                sel.recv(&actor.rx);
+            }
+
+            let oper = sel.select();
+            let idx = oper.index();
+
+            if idx == 0 {
+                None
+            } else {
+                let id = ids[idx - 1];
+                let actor = actors.get(&id).unwrap();
+                let msg = oper.recv(&actor.rx).unwrap();
+                Some((id, msg))
+            }
+        };
+
+        match selected {
+            None => {
+                match ctrl_rx.recv() {
+                    Ok(WorkerMsg::Spawn(params)) => {
+                        let actor = LocalActor::new(params);
+                        actors.insert(actor.id, actor);
+                    }
+                    Ok(WorkerMsg::Shutdown) => {
+                        for (_, actor) in actors.iter_mut() {
+                            if let Some(ref ctx) = actor.ctx {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if let Some(ref h) = ctx.unmount_handler {
+                                        h();
+                                    }
+                                }));
+                            }
+                            actor.registry.unregister(&actor.name);
+                        }
+                        break 'outer;
+                    }
+                    Err(_) => break 'outer,
+                }
+            }
+            Some((id, msg)) => {
+                let actor = actors.get_mut(&id).unwrap();
+                if run_actor_batch(actor, Some(msg)).is_err() {
+                    actors.remove(&id);
+                }
+            }
+        }
+    }
+}
+
+fn run_actor_batch(actor: &mut LocalActor, first_msg: Option<Message>) -> Result<(), ()> {
+    if actor.ctx.is_none() {
+        let engine_ref = match actor.engine.upgrade() {
+            Some(arc) => arc,
+            None => return Err(()),
+        };
+
+        let mut ctx = Context::new(
+            actor.id,
+            actor.name.clone(),
+            actor.state_store.clone(),
+            actor.rx.clone(),
+            actor.tx.clone(),
+            engine_ref,
+        );
+
+        let setup = actor.setup.clone();
+        let is_first = actor.is_first_mount;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            setup(&mut ctx);
+            if is_first {
+                if let Some(ref h) = ctx.mount_handler {
+                    h();
+                }
+            }
+        }));
+
+        match result {
+            Ok(()) => {
+                actor.is_first_mount = false;
+                actor.ctx = Some(ctx);
+            }
+            Err(_) => {
+                return handle_actor_panic(actor);
+            }
+        }
+    }
+
+    let ctx = match actor.ctx.as_mut() {
+        Some(c) => c,
+        None => return Err(()),
+    };
+
+    if !ctx.engine.running.load(Ordering::SeqCst) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(ref h) = ctx.unmount_handler {
+                h();
+            }
+        }));
+        actor.registry.unregister(&actor.name);
+        return Err(());
+    }
+
+    if let Some(msg) = first_msg {
+        ctx.metrics.inc_received();
+        if let Some(ref handler) = ctx.message_handler {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler(msg);
+            }));
+            if result.is_err() {
+                return handle_actor_panic(actor);
+            }
+        }
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        loop {
+            match ctx.rx.try_recv() {
+                Ok(msg) => {
+                    ctx.metrics.inc_received();
+                    if let Some(ref handler) = ctx.message_handler {
+                        handler(msg);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    }));
+
+    match result {
+        Ok(()) => {
+            if !ctx.engine.running.load(Ordering::SeqCst) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(ref h) = ctx.unmount_handler {
+                        h();
+                    }
+                }));
+                actor.registry.unregister(&actor.name);
+                return Err(());
+            }
+            Ok(())
+        }
+        Err(_) => handle_actor_panic(actor),
+    }
+}
+
+fn handle_actor_panic(actor: &mut LocalActor) -> Result<(), ()> {
+    actor.recovery_count += 1;
+    if actor.recovery_count > actor.max_recoveries && actor.last_recovery.elapsed() < actor.recovery_window {
+        if let Some(ref ctx) = actor.ctx {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(ref h) = ctx.unmount_handler {
+                    h();
+                }
+            }));
+        }
+        actor.registry.unregister(&actor.name);
+        tracing::error!(
+            "[Actor {}] CIRCUIT BREAKER TRIPPED after {} recoveries — halting.",
+            actor.id, actor.recovery_count
+        );
+        return Err(());
+    }
+
+    actor.last_recovery = Instant::now();
+    let start = Instant::now();
+    actor.arena.reset();
+    let elapsed = start.elapsed();
+
+    if let Some(ref ctx) = actor.ctx {
+        ctx.metrics.inc_panic();
+        ctx.metrics.inc_recovery();
+        tracing::debug!("[Actor {}] recovered in {:?}", actor.id, elapsed);
+        if let Some(ref h) = ctx.panic_handler {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h()));
+        }
+    }
+
+    actor.ctx = None;
+    Ok(())
 }
 
 impl Engine {
@@ -239,6 +454,9 @@ impl Engine {
 
     pub fn shutdown(&self) {
         self.inner.running.store(false, Ordering::SeqCst);
+        for worker in &self.inner.workers {
+            let _ = worker.send(WorkerMsg::Shutdown);
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -326,3 +544,4 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
